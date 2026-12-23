@@ -17,9 +17,11 @@
 #      radar ships a raw binary, so each cell consumes the staged
 #      release-artifacts/radar-linux-<arch> directly — there is no
 #      re-tar / normalize step (unlike the tarball-based pipelines).
+#      SLES RPMs build in the SLES BCI container (package-zypper-rpm).
 #   3. Push RPMs to dnf.pgedge.com and DEBs to apt.pgedge.com (batched
 #      multi-target invocation per family; cross-repo lock is per
-#      (family, repo_type)).
+#      (family, repo_type)), and SLES RPMs to zypper.pgedge.com
+#      (push-zypper-rpm, _zypper_lock), then install-test them.
 #   4. Publish a manifest under _pending/<repo_type>/<component>/ for QA to
 #      certify; promote.yml in pgedge-repo-manager picks it up from there.
 #   5. Certify the packages with PEP (pgedge-pep-test): each build cell records
@@ -83,6 +85,11 @@ jobs:
             has_deb:    ${{ steps.detect.outputs.has_deb }}
             dnf_ts:     ${{ steps.detect.outputs.dnf_ts }}
             apt_ts:     ${{ steps.detect.outputs.apt_ts }}
+            # SLES: majors from SLES_VERSIONS in packaging/common.sh.
+            has_sles:           ${{ steps.detect.outputs.has_sles }}
+            sles_matrix:        ${{ steps.detect.outputs.sles_matrix }}
+            zypper_push_matrix: ${{ steps.detect.outputs.zypper_push_matrix }}
+            zypper_test_matrix: ${{ steps.detect.outputs.zypper_test_matrix }}
         steps:
             - name: Checkout code
               uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -113,6 +120,7 @@ jobs:
                   archs: '["amd64","arm64"]'
                   rpm_images: '["almalinux:9","almalinux:10"]'
                   deb_images: '["ubuntu:jammy","ubuntu:noble","ubuntu:resolute","debian:bookworm","debian:trixie"]'
+                  skip_sles_rpm: 'false'
 
     # =========================================================================
     # Tag parsing → (repo_type, component-version, component-buildnum).  On
@@ -499,6 +507,346 @@ jobs:
                   aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
     # =========================================================================
+    # SLES build: one cell per (SLES major, arch) in the SLES BCI container.
+    # pgedge-builder-action has no SUSE support, so docker runs it here.
+    # =========================================================================
+    package-zypper-rpm:
+        name: Package SLES RPM (sles${{ matrix.sles }} ${{ matrix.arch }})
+        needs: [detect-matrix, determine-repo-type, goreleaser]
+        if: |
+            always() &&
+            needs.determine-repo-type.result == 'success' &&
+            needs.detect-matrix.result == 'success' &&
+            needs.goreleaser.result == 'success' &&
+            needs.detect-matrix.outputs.has_sles == 'true'
+        runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.detect-matrix.outputs.sles_matrix) }}
+        env:
+            IMAGE:              registry.suse.com/bci/bci-base:${{ matrix.sp }}
+            REPO_TYPE:          ${{ needs.determine-repo-type.outputs.repo-type }}
+            COMPONENT_VERSION:  ${{ needs.determine-repo-type.outputs.component-version }}
+            COMPONENT_BUILDNUM: ${{ needs.determine-repo-type.outputs.component-buildnum }}
+            COMPONENT_BRANCH:   ${{ needs.determine-repo-type.outputs.effective-tag }}
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+              with:
+                  # No token in .git/config for the container.
+                  persist-credentials: false
+
+            - name: Download release artifacts
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+              with:
+                  name: release-artifacts
+                  path: release-artifacts
+
+            - name: Derive paths
+              id: meta
+              env:
+                  MAJOR: ${{ matrix.sles }}
+                  ARCH:  ${{ matrix.arch }}
+              run: |
+                  set -euo pipefail
+                  arch_label=x86_64; [ "$ARCH" = arm64 ] && arch_label=aarch64
+                  host_dir="output/sles${MAJOR}-${ARCH}"
+                  mkdir -p "$host_dir"
+                  {
+                      echo "host_dir=$host_dir"
+                      # Push and test pick the newest -r<attempt>.
+                      echo "artifact=sles-${MAJOR}-${arch_label}-radar-v${COMPONENT_VERSION}-b${COMPONENT_BUILDNUM}-r${GITHUB_RUN_ATTEMPT}"
+                  } >> "$GITHUB_OUTPUT"
+
+            - name: Build in ${{ env.IMAGE }}
+              env:
+                  GPG_PRIVATE_B64:        ${{ secrets.GPG_FIPS_RPM_PRIVATE_KEY }}
+                  GPG_PUBLIC_B64:         ${{ secrets.GPG_FIPS_RPM_PUBLIC_KEY }}
+                  PGEDGE_REPO_CLIENT_CRT: ${{ secrets.PGEDGE_REPO_CLIENT_CRT }}
+                  PGEDGE_REPO_CLIENT_KEY: ${{ secrets.PGEDGE_REPO_CLIENT_KEY }}
+                  HOST_DIR:               ${{ steps.meta.outputs.host_dir }}
+              run: |
+                  set -euo pipefail
+                  # Keys and cert: read-only mounts from RUNNER_TEMP.
+                  keydir="$RUNNER_TEMP/sles-keys.$$"
+                  mkdir -m 700 "$keydir"
+                  printf '%s' "$GPG_PRIVATE_B64" | base64 --decode > "$keydir/private.key"
+                  printf '%s' "$GPG_PUBLIC_B64" | base64 --decode > "$keydir/public.key"
+                  chmod 0444 "$keydir"/*.key
+
+                  certdir="$RUNNER_TEMP/sles-repo-client.$$"
+                  mkdir -m 700 "$certdir"
+                  trap 'rm -rf "$keydir" "$certdir"' EXIT
+                  if [ -z "${PGEDGE_REPO_CLIENT_CRT:-}" ] || [ -z "${PGEDGE_REPO_CLIENT_KEY:-}" ]; then
+                      echo "::error::PGEDGE_REPO_CLIENT_CRT / PGEDGE_REPO_CLIENT_KEY are not set"
+                      exit 1
+                  fi
+                  printf '%s\n' "$PGEDGE_REPO_CLIENT_CRT" > "$certdir/client.crt"
+                  (umask 077; printf '%s\n' "$PGEDGE_REPO_CLIENT_KEY" > "$certdir/client.key")
+                  chmod 0444 "$certdir/client.crt"
+                  chmod 0400 "$certdir/client.key"
+
+                  # *_KEY_FILE only need to be set; keys come from the mount.
+                  docker run --rm \
+                      -v "$certdir:/run/pgedge-repo-client:ro" \
+                      -v "$keydir:/run/keys:ro" \
+                      -v "$GITHUB_WORKSPACE:/build" \
+                      -v "$GITHUB_WORKSPACE/$HOST_DIR:/output" \
+                      -e COMPONENT_BRANCH -e COMPONENT_VERSION -e COMPONENT_BUILDNUM -e REPO_TYPE \
+                      -e PRIVATE_KEY_FILE=/tmp/none -e PUBLIC_KEY_FILE=/tmp/none \
+                      "$IMAGE" \
+                      bash -c 'set -euo pipefail
+                               zypper -n --gpg-auto-import-keys install -y gpg2 rpm-build >/dev/null
+                               gpg --batch --import /run/keys/private.key
+                               gpg --batch --import /run/keys/public.key
+                               rpm --import /run/keys/public.key
+                               cd /build && bash ./common/build.sh packaging'
+
+            - name: Upload SLES cell artifact
+              uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+              with:
+                  name: ${{ steps.meta.outputs.artifact }}
+                  path: ${{ steps.meta.outputs.host_dir }}/
+                  if-no-files-found: error
+                  retention-days: 7
+
+    # =========================================================================
+    # SLES push: one job per major, all archs, tag-only.
+    # CRITICAL: lock-prefix _zypper_lock (the builder defaults to _dnf_lock).
+    # Actions @main: signed repomd.xml and backups under .../zypper/<N>/.
+    # =========================================================================
+    push-zypper-rpm:
+        name: Push SLES ${{ matrix.os_version }} (all archs)
+        if: |
+            always() && github.ref_type == 'tag' &&
+            needs.detect-matrix.outputs.has_sles == 'true' &&
+            (needs.package-zypper-rpm.result == 'success' ||
+             (github.event.inputs.force_push == 'true' && needs.package-zypper-rpm.result != 'cancelled'))
+        needs: [detect-matrix, determine-repo-type, package-zypper-rpm]
+        runs-on: ubuntu-latest
+        concurrency:
+            group: zypper-push-${{ needs.determine-repo-type.outputs.repo-type }}-sles-${{ matrix.os_version }}
+            cancel-in-progress: false
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.detect-matrix.outputs.zypper_push_matrix) }}
+        env:
+            REPO_TYPE:         ${{ needs.determine-repo-type.outputs.repo-type }}
+            COMPONENT_VERSION: ${{ needs.determine-repo-type.outputs.component-version }}
+            COMPONENT_NAME:    ${{ github.event.repository.name }}
+        steps:
+            - name: Check the SLES repo secrets
+              env:
+                  ZYPPER_S3_BUCKET_NAME:          ${{ secrets.ZYPPER_S3_BUCKET_NAME }}
+                  ZYPPER_CLOUDFRONT_DISTRIBUTION: ${{ secrets.ZYPPER_CLOUDFRONT_DISTRIBUTION }}
+              run: |
+                  missing=0
+                  for v in ZYPPER_S3_BUCKET_NAME ZYPPER_CLOUDFRONT_DISTRIBUTION; do
+                      if [ -z "${!v}" ]; then echo "::error::Secret $v is not set"; missing=1; fi
+                  done
+                  exit $missing
+
+            - name: Download the SLES ${{ matrix.os_version }} artifacts (all archs)
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+              with:
+                  pattern: sles-${{ matrix.os_version }}-*
+                  path: ./sles-collected
+                  merge-multiple: false
+
+            - name: Select the newest build attempt and flatten
+              id: check
+              env:
+                  SRC:  ./sles-collected
+                  DEST: ./sles-rpms
+              run: |
+                  set -euo pipefail
+                  # Reruns leave older attempts: keep the newest per cell.
+                  declare -A best=()
+                  for d in "$SRC"/*/; do
+                      [ -d "$d" ] || continue
+                      n=$(basename "$d")
+                      [[ "$n" =~ ^(.+)-r([0-9]+)$ ]] || { echo "::error::Unexpected artifact name: $n"; exit 1; }
+                      k="${BASH_REMATCH[1]}"; a="${BASH_REMATCH[2]}"
+                      if [ -z "${best[$k]:-}" ] || [ "$a" -gt "${best[$k]}" ]; then best[$k]=$a; fi
+                  done
+                  mkdir -p "$DEST"
+                  for k in "${!best[@]}"; do
+                      echo "Using ${k}-r${best[$k]}"
+                      find "$SRC/${k}-r${best[$k]}" -type f -name '*.rpm' -exec cp -t "$DEST" -- {} +
+                  done
+                  n=$(find "$DEST" -name '*.rpm' | wc -l)
+                  echo "RPMs: $n"; ls -l "$DEST"
+                  if [ "$n" -eq 0 ]; then echo "::error::No SLES RPMs to push"; exit 1; fi
+
+            - name: Checkout pgEdge action repos @main
+              env:
+                  TOKEN: ${{ secrets.PGEDGE_BUILDER_TOKEN }}
+              run: |
+                  set -euo pipefail
+                  mkdir -p .github/actions
+                  for repo in pgedge-dnf-repo-builder pgedge-backup-artifacts; do
+                      git clone --depth 1 --branch main \
+                          "https://x-access-token:${TOKEN}@github.com/pgEdge/${repo}.git" \
+                          ".github/actions/${repo}"
+                  done
+
+            - name: Push RPMs to the SLES repo (signed metadata)
+              uses: ./.github/actions/pgedge-dnf-repo-builder
+              with:
+                  s3-bucket: ${{ secrets.ZYPPER_S3_BUCKET_NAME }}
+                  cf-distribution: ${{ secrets.ZYPPER_CLOUDFRONT_DISTRIBUTION }}
+                  repo-type: ${{ env.REPO_TYPE }}
+                  os-version: sles-${{ matrix.os_version }}
+                  rpm-dir: ./sles-rpms
+                  aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+                  # Never drop: the default is the EL lock, _dnf_lock.
+                  lock-bucket: ${{ secrets.S3_BACKUP_BUCKET_NAME }}
+                  lock-prefix: _zypper_lock
+                  sign-repo-metadata: 'true'
+                  repo-signing-key: ${{ secrets.GPG_FIPS_RPM_PRIVATE_KEY }}
+
+            - name: Back up RPMs to S3 (under zypper/<N>/)
+              uses: ./.github/actions/pgedge-backup-artifacts
+              with:
+                  s3-backup-bucket: ${{ secrets.S3_BACKUP_BUCKET_NAME }}
+                  repo-type: ${{ env.REPO_TYPE }}
+                  os-version: ${{ matrix.os_version }}
+                  output-dir: ./sles-rpms
+                  component-name: ${{ env.COMPONENT_NAME }}
+                  component-version: ${{ env.COMPONENT_VERSION }}
+                  # Same as push-dnf; paths differ (dnf/ vs zypper/).
+                  timestamp: ${{ needs.detect-matrix.outputs.dnf_ts }}
+                  aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+    # =========================================================================
+    # SLES install test: this run's exact builds from <repo_type>/sles-<N>,
+    # set up as a customer would. PEP covers EL and DEB only.
+    # =========================================================================
+    test-zypper-rpm:
+        name: Test SLES install (sles${{ matrix.os_version }} ${{ matrix.arch }})
+        needs: [detect-matrix, determine-repo-type, push-zypper-rpm]
+        if: always() && needs.push-zypper-rpm.result == 'success'
+        runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.detect-matrix.outputs.zypper_test_matrix) }}
+        steps:
+            - name: Download this cell's SLES artifact
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+              with:
+                  pattern: sles-${{ matrix.os_version }}-${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-*
+                  path: ./cell-collected
+                  merge-multiple: false
+
+            - name: Select the newest build attempt
+              env:
+                  SRC:  ./cell-collected
+                  DEST: ./cell-rpms
+              run: |
+                  set -euo pipefail
+                  declare -A best=()
+                  for d in "$SRC"/*/; do
+                      [ -d "$d" ] || continue
+                      n=$(basename "$d")
+                      [[ "$n" =~ ^(.+)-r([0-9]+)$ ]] || { echo "::error::Unexpected artifact name: $n"; exit 1; }
+                      k="${BASH_REMATCH[1]}"; a="${BASH_REMATCH[2]}"
+                      if [ -z "${best[$k]:-}" ] || [ "$a" -gt "${best[$k]}" ]; then best[$k]=$a; fi
+                  done
+                  mkdir -p "$DEST"
+                  for k in "${!best[@]}"; do
+                      find "$SRC/${k}-r${best[$k]}" -type f -name '*.rpm' -exec cp -t "$DEST" -- {} +
+                  done
+                  ls -l "$DEST"
+
+            - name: Install from ${{ needs.determine-repo-type.outputs.repo-type }}/sles-${{ matrix.os_version }} and verify
+              env:
+                  IMAGE:  registry.suse.com/bci/bci-base:${{ matrix.sp }}
+                  ARCH:   ${{ matrix.arch }}
+                  TARGET: ${{ needs.determine-repo-type.outputs.repo-type }}
+                  ZYPPER_HOST: zypper.pgedge.com
+                  PGEDGE_REPO_CLIENT_CRT: ${{ secrets.PGEDGE_REPO_CLIENT_CRT }}
+                  PGEDGE_REPO_CLIENT_KEY: ${{ secrets.PGEDGE_REPO_CLIENT_KEY }}
+              run: |
+                  set -euo pipefail
+                  docker run --rm --platform="linux/${ARCH}" \
+                      -e TARGET -e ZYPPER_HOST \
+                      -e PGEDGE_REPO_CLIENT_CRT -e PGEDGE_REPO_CLIENT_KEY \
+                      -v "$PWD/cell-rpms:/rpms:ro" \
+                      "$IMAGE" bash -c '
+                          set -euo pipefail
+
+                          echo "::group::Install the repo client certificate"
+                          install -d -m 0755 /etc/pki/pgedge
+                          printf "%s\n" "$PGEDGE_REPO_CLIENT_CRT" > /etc/pki/pgedge/client.crt
+                          (umask 077; printf "%s\n" "$PGEDGE_REPO_CLIENT_KEY" > /etc/pki/pgedge/client.key)
+                          chmod 0644 /etc/pki/pgedge/client.crt
+                          echo "::endgroup::"
+
+                          echo "::group::Refresh the SUSE repositories"
+                          zypper -n --gpg-auto-import-keys refresh
+                          echo "::endgroup::"
+
+                          echo "::group::Configure pgEdge repo (${TARGET})"
+                          # Bootstrapped from downloads.pgedge.com (not gated).
+                          rpm --import https://downloads.pgedge.com/keys/dnf/pgedge-rsa.pub
+                          zypper -n install -y https://downloads.pgedge.com/slesrpm/pgedge-release-latest.noarch.rpm
+                          sed -i "s|//${ZYPPER_HOST}/release/|//${ZYPPER_HOST}/${TARGET}/|" /etc/zypp/repos.d/pgedge.repo
+                          pgedge-subscription-manager install \
+                              /etc/pki/pgedge/client.crt /etc/pki/pgedge/client.key --force
+                          # Enable only repos that serve metadata.
+                          enabled=()
+                          for name in pgedge pgedge-noarch; do
+                              url=$(awk -v s="[$name]" "\$0 == s { f = 1; next } /^\\[/ { f = 0 }
+                                      f && sub(/^baseurl=/, \"\") { sub(/\\?.*/, \"\"); print; exit }" \
+                                      /etc/zypp/repos.d/pgedge.repo)
+                              if [ -n "$url" ] &&
+                                 curl -fsS -o /dev/null --cert /etc/pki/pgedge/client.crt \
+                                   --key /etc/pki/pgedge/client.key "${url%/}/repodata/repomd.xml"; then
+                                  enabled+=("$name")
+                              else
+                                  echo "$name: ${url:-no baseurl} serves no metadata; disabling it"
+                                  zypper -n modifyrepo --disable "$name"
+                              fi
+                          done
+                          if [ ${#enabled[@]} -eq 0 ]; then
+                              echo "::error::No pgEdge repository serves metadata for ${TARGET}"; exit 1
+                          fi
+                          echo "::endgroup::"
+
+                          echo "::group::Refresh the pgEdge repositories (fails unless repomd.xml.asc verifies)"
+                          zypper -n refresh "${enabled[@]}"
+                          echo "::endgroup::"
+
+                          caps=(); want=()
+                          for f in /rpms/*.rpm; do
+                              case "$f" in *.src.rpm|*-debuginfo-*|*-debugsource-*) continue ;; esac
+                              caps+=("$(rpm -qp --nosignature --qf "%{NAME}.%{ARCH}=%{EPOCHNUM}:%{VERSION}-%{RELEASE}" "$f")")
+                              want+=("$(rpm -qp --nosignature --qf "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}" "$f")")
+                          done
+                          echo "::group::Install"
+                          printf "  %s\n" "${caps[@]}"
+                          zypper -n install -y "${caps[@]}"
+                          echo "::endgroup::"
+
+                          echo "::group::Verify"
+                          bad=0
+                          for w in "${want[@]}"; do
+                              n=${w%% *}
+                              got=$(rpm -q --qf "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n" "$n" 2>/dev/null || true)
+                              if printf "%s\n" "$got" | grep -qxF -- "$w"; then
+                                  echo "  OK $w ($(rpm -q --qf "%{RSAHEADER:pgpsig}" "$n"))"
+                              else
+                                  echo "::error::expected $w, installed: ${got:-nothing}"; bad=$((bad + 1))
+                              fi
+                          done
+                          [ $bad -eq 0 ] || exit 1
+                          radar --version
+                          echo "::endgroup::"
+                      '
+
+    # =========================================================================
     # DEB build matrix — one cell per (distro, arch).  Each cell stages the
     # arch-specific raw radar binary from the `release-artifacts` workflow
     # artifact (created by the goreleaser job) and produces arch-specific
@@ -794,7 +1142,7 @@ jobs:
     # =========================================================================
     publish-manifest:
         name: Publish aggregated backup manifest
-        needs: [detect-matrix, determine-repo-type, push-dnf, push-apt]
+        needs: [detect-matrix, determine-repo-type, push-dnf, push-apt, package-zypper-rpm, push-zypper-rpm, test-zypper-rpm]
         if: always() && needs.determine-repo-type.result == 'success'
         runs-on: ubuntu-latest
         env:
@@ -818,10 +1166,13 @@ jobs:
                   SIMULATED:        ${{ needs.determine-repo-type.outputs.simulated }}
                   PUSH_DNF_RESULT:  ${{ needs.push-dnf.result }}
                   PUSH_APT_RESULT:  ${{ needs.push-apt.result }}
+                  PUSH_ZYPPER_RESULT: ${{ needs.push-zypper-rpm.result }}
                   DNF_TS:           ${{ needs.push-dnf.outputs.timestamp }}
                   APT_TS:           ${{ needs.push-apt.outputs.timestamp }}
+                  ZYPPER_TS:        ${{ needs.detect-matrix.outputs.dnf_ts }}
                   RPM_MATRIX:       ${{ needs.detect-matrix.outputs.rpm_matrix }}
                   DEB_MATRIX:       ${{ needs.detect-matrix.outputs.deb_matrix }}
+                  SLES_MATRIX:      ${{ needs.detect-matrix.outputs.sles_matrix }}
               run: |
                   set -euo pipefail
                   mkdir -p aggregated
@@ -875,6 +1226,27 @@ jobs:
                       done < <(echo "$DEB_MATRIX" | jq -r '.include[] | [.image, (.image | split(":")[1]), .arch] | @tsv')
                   fi
 
+                  # SLES cells: family rpm, os_version sles-<N>, .../zypper/<N>/.
+                  zypper_backups='[]'
+                  if [ "${PUSH_ZYPPER_RESULT}" = "success" ] && [ -n "${ZYPPER_TS}" ]; then
+                      for major in $(echo "$SLES_MATRIX" | jq -r '[.include[].sles] | unique | .[]'); do
+                          path="${REPO_TYPE}/${COMPONENT_NAME}/${CV}/${ZYPPER_TS}/zypper/${major}/"
+                          zypper_backups="$(jq -c --arg p "${path}" '. + [$p]' <<<"${zypper_backups}")"
+                      done
+                      while IFS=$'\t' read -r major sp arch; do
+                          path="${REPO_TYPE}/${COMPONENT_NAME}/${CV}/${ZYPPER_TS}/zypper/${major}/"
+                          cell="$(jq -nc \
+                              --arg fam rpm --arg comp "$COMPONENT_NAME" --arg cv "$CV" \
+                              --arg img "registry.suse.com/bci/bci-base:${sp}" --arg ver "sles-${major}" \
+                              --arg arch "${arch}" \
+                              --arg bp "${path}" --arg ts "$ZYPPER_TS" --arg rt "$REPO_TYPE" \
+                              '{family:$fam, component:$comp, component_version:$cv,
+                                image:$img, arch:$arch, os_version:$ver,
+                                backup_path:$bp, timestamp:$ts, repo_type:$rt}')"
+                          cells="$(jq -c --argjson c "${cell}" '. + [$c]' <<<"${cells}")"
+                      done < <(echo "$SLES_MATRIX" | jq -r '.include[] | [.sles, .sp, .arch] | @tsv')
+                  fi
+
                   jq -n \
                       --arg     run_id              "${GITHUB_RUN_ID}" \
                       --arg     run_attempt         "${GITHUB_RUN_ATTEMPT}" \
@@ -888,10 +1260,13 @@ jobs:
                       --arg     repo_type           "${REPO_TYPE}" \
                       --arg     dnf_timestamp       "${DNF_TS}" \
                       --arg     apt_timestamp       "${APT_TS}" \
+                      --arg     zypper_timestamp    "${ZYPPER_TS}" \
                       --arg     push_dnf_outcome    "${PUSH_DNF_RESULT}" \
                       --arg     push_apt_outcome    "${PUSH_APT_RESULT}" \
+                      --arg     push_zypper_outcome "${PUSH_ZYPPER_RESULT}" \
                       --argjson dnf_backups         "${dnf_backups}" \
                       --argjson apt_backups         "${apt_backups}" \
+                      --argjson zypper_backups      "${zypper_backups}" \
                       --argjson cells               "${cells}" \
                       '{run_id:$run_id, run_attempt:$run_attempt,
                         repo:$repo, tag:$tag, simulated:$simulated,
@@ -903,9 +1278,9 @@ jobs:
                         inputs:{component:$component_name,
                                 component_version:$component_version,
                                 component_buildnum:$component_buildnum},
-                        timestamps:{dnf:$dnf_timestamp, apt:$apt_timestamp},
-                        push_results:{dnf:$push_dnf_outcome, apt:$push_apt_outcome},
-                        backups:{dnf:$dnf_backups, apt:$apt_backups},
+                        timestamps:{dnf:$dnf_timestamp, apt:$apt_timestamp, zypper:$zypper_timestamp},
+                        push_results:{dnf:$push_dnf_outcome, apt:$push_apt_outcome, zypper:$push_zypper_outcome},
+                        backups:{dnf:$dnf_backups, apt:$apt_backups, zypper:$zypper_backups},
                         cells:$cells}' \
                       > aggregated/manifest.json
                   cat aggregated/manifest.json
@@ -926,7 +1301,7 @@ jobs:
                           "**Tag:** `\(.tag)`" + (if .simulated then " *(simulated)*" else "" end) + "  ",
                           "**Repo type:** `\(.repo_type)`  ",
                           "**Component:** `\(.component_name) \(.component_version)-\(.component_buildnum)`  ",
-                          "**Push results:** dnf=`\(.push_results.dnf)`, apt=`\(.push_results.apt)`  ",
+                          "**Push results:** dnf=`\(.push_results.dnf)`, apt=`\(.push_results.apt)`, zypper=`\(.push_results.zypper)`  ",
                           "**Timestamps:** dnf=`\(.timestamps.dnf // "—")`, apt=`\(.timestamps.apt // "—")`"
                       ' aggregated/manifest.json
                       echo ""
@@ -940,6 +1315,12 @@ jobs:
                       jq -r '.backups.apt[]? | "- `" + . + "`"' aggregated/manifest.json
                       if [ "$(jq -r '.backups.apt | length' aggregated/manifest.json)" = "0" ]; then
                           echo "_(none — push-apt skipped or no packages)_"
+                      fi
+                      echo ""
+                      echo "### Backup paths (SLES)"
+                      jq -r '.backups.zypper[]? | "- `" + . + "`"' aggregated/manifest.json
+                      if [ "$(jq -r '.backups.zypper | length' aggregated/manifest.json)" = "0" ]; then
+                          echo "_(none — push-zypper-rpm skipped or no packages)_"
                       fi
                   } >> "$GITHUB_STEP_SUMMARY"
 
@@ -988,11 +1369,15 @@ jobs:
                   REPO_TYPE:        ${{ needs.determine-repo-type.outputs.repo-type }}
                   PUSH_DNF_RESULT:  ${{ needs.push-dnf.result }}
                   PUSH_APT_RESULT:  ${{ needs.push-apt.result }}
-                  # has_rpm / has_deb let the status logic distinguish
+                  PUSH_ZYPPER_RESULT: ${{ needs.push-zypper-rpm.result }}
+                  BUILD_ZYPPER_RESULT: ${{ needs.package-zypper-rpm.result }}
+                  TEST_ZYPPER_RESULT: ${{ needs.test-zypper-rpm.result }}
+                  # has_rpm / has_deb / has_sles let the status logic distinguish
                   # "family was skipped because it doesn't exist" from
                   # "family was skipped because something upstream failed".
                   HAS_RPM:          ${{ needs.detect-matrix.outputs.has_rpm }}
                   HAS_DEB:          ${{ needs.detect-matrix.outputs.has_deb }}
+                  HAS_SLES:         ${{ needs.detect-matrix.outputs.has_sles }}
                   ACTOR:            ${{ github.actor }}
                   REPO_URL:         ${{ github.server_url }}/${{ github.repository }}
               run: |
@@ -1037,6 +1422,13 @@ jobs:
                               *)       appl_failed=$((appl_failed+1)) ;;
                           esac
                       fi
+                      if [ "${HAS_SLES:-false}" = "true" ]; then
+                          case "${PUSH_ZYPPER_RESULT}" in
+                              success) appl_success=$((appl_success+1)) ;;
+                              skipped) appl_skipped=$((appl_skipped+1)) ;;
+                              *)       appl_failed=$((appl_failed+1)) ;;
+                          esac
+                      fi
                       total=$((appl_success + appl_failed + appl_skipped))
                       if [ "$total" -eq 0 ]; then
                           status="Skipped"
@@ -1048,6 +1440,12 @@ jobs:
                           status="Skipped"
                       else
                           status="Failed"
+                      fi
+                      # A failed SLES build or install test makes it Partial.
+                      if [ "${HAS_SLES:-false}" = "true" ] && [ "$status" = "Success" ]; then
+                          for r in "${BUILD_ZYPPER_RESULT}" "${TEST_ZYPPER_RESULT}"; do
+                              [ "$r" = "failure" ] && status="Partial"
+                          done
                       fi
                   fi
 
@@ -1079,13 +1477,23 @@ jobs:
                         {title:"When",         value:("<!date^" + $unix_ts + "^{date_short_pretty} at {time}|" + $fallback_ts + ">")}
                       ]')
 
-                  result_fields=$(jq -nc \
-                      --arg dnf "${PUSH_DNF_RESULT}" \
-                      --arg apt "${PUSH_APT_RESULT}" \
-                      '[
-                        {title:"Push DNF", value:("`" + $dnf + "`")},
-                        {title:"Push APT", value:("`" + $apt + "`")}
-                      ]')
+                  # Results table, as in pgedge-enterprise-packages. EL/DEB
+                  # are tested by PEP, SLES by test-zypper-rpm.
+                  r() { echo "${1:-skipped}"; }
+                  if [ "${HAS_SLES:-false}" = "true" ]; then
+                      if [ "${BUILD_ZYPPER_RESULT}" = "success" ]; then z_push=$(r "${PUSH_ZYPPER_RESULT}"); else z_push="build $(r "${BUILD_ZYPPER_RESULT}")"; fi
+                      z_test=$(r "${TEST_ZYPPER_RESULT}")
+                  else
+                      z_push="N/A"; z_test="N/A"
+                  fi
+                  row() { printf '%-9s %-11s %-21s %s' "$1" "$2" "$3" "$4"; }
+                  results_lines=$(jq -nc \
+                      --arg h "$(row Results 'EL (dnf)' 'Debian/Ubuntu (apt)' 'SLES (zypper)')" \
+                      --arg p "$(row Push "$(r "${PUSH_DNF_RESULT}")" "$(r "${PUSH_APT_RESULT}")" "$z_push")" \
+                      --arg t "$(row Test PEP PEP "$z_test")" \
+                      '[$h, $p, $t]')
+                  echo "$results_lines" | jq -r '.[]'
+                  result_fields='[]'
 
                   # Full backup paths in code blocks (operationally useful
                   # for diagnostics and audit). Publisher elides empty
@@ -1093,12 +1501,19 @@ jobs:
                   dnf_paths=$(jq -c '.backups.dnf // []' aggregated/manifest.json)
                   apt_paths=$(jq -c '.backups.apt // []' aggregated/manifest.json)
                   code_sections=$(jq -nc \
+                      --argjson res "${results_lines}" \
                       --argjson dnf "${dnf_paths}" \
                       --argjson apt "${apt_paths}" \
                       '[
+                        {title:"Results",          lines:$res},
                         {title:"DNF backup paths", lines:$dnf},
                         {title:"APT backup paths", lines:$apt}
                       ]')
+                  zypper_paths=$(jq -c '.backups.zypper // []' aggregated/manifest.json)
+                  if [ "${zypper_paths}" != "[]" ]; then
+                      code_sections=$(jq -c --argjson z "${zypper_paths}" \
+                          '. + [{title:"ZYPPER backup paths", lines:$z}]' <<< "${code_sections}")
+                  fi
 
                   {
                       echo "status=${status}"
@@ -1131,8 +1546,8 @@ jobs:
                   repo_type:        ${{ needs.determine-repo-type.outputs.repo-type }}
                   component_name:   ${{ env.COMPONENT_NAME }}
                   # Skip the _pending/ upload when there's nothing to QA:
-                  # simulate_tag dispatches or both-pushes-failed runs.
-                  skip_publish: ${{ needs.determine-repo-type.outputs.simulated == 'true' || (needs.push-dnf.result != 'success' && needs.push-apt.result != 'success') }}
+                  # simulate_tag dispatches or runs where every push failed.
+                  skip_publish: ${{ needs.determine-repo-type.outputs.simulated == 'true' || (needs.push-dnf.result != 'success' && needs.push-apt.result != 'success' && needs.push-zypper-rpm.result != 'success') }}
                   # Status computed in compose_slack from push results +
                   # the simulated flag (mirrors the old notify-slack logic).
                   # We pass it explicitly because the publisher's auto-

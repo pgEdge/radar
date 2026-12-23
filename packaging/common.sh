@@ -19,3 +19,6 @@ if command -v apt-get &>/dev/null; then
 fi
 
 export REPO_TYPE="${REPO_TYPE:-daily}"
+
+# SLES majors to build ("15", or "15 16"); omit for none.
+export SLES_VERSIONS="15"

@@ -17,7 +17,11 @@ CWD="$(pwd)"
 ARTIFACT_DIR="${ARTIFACT_DIR:-${CWD}/release-artifacts}"
 
 prepare() {
-  setup_dnf_build_env
+  if is_suse_platform; then
+    setup_zypper_build_env
+  else
+    setup_dnf_build_env
+  fi
 
   echo "Copying packaging files..."
   cp ${COMPONENT_NAME}/rpm/radar.spec ~/rpmbuild/SPECS/
@@ -45,11 +49,16 @@ prepare() {
   fi
 
   echo "Installing RPM build dependencies..."
-  dnf builddep -y \
-    --define "radar_version ${RADAR_VERSION}" \
-    --define "radar_buildnum ${RADAR_BUILDNUM}" \
-    --define "arch ${ARCH}" \
-    ~/rpmbuild/SPECS/radar.spec
+  local -a defs=(
+    --define "radar_version ${RADAR_VERSION}"
+    --define "radar_buildnum ${RADAR_BUILDNUM}"
+    --define "arch ${ARCH}"
+  )
+  if is_suse_platform; then
+    zypper_builddep ~/rpmbuild/SPECS/radar.spec "${defs[@]}"
+  else
+    dnf builddep -y "${defs[@]}" ~/rpmbuild/SPECS/radar.spec
+  fi
 }
 
 build() {
