@@ -449,8 +449,9 @@ jobs:
               run: |
                   set -euo pipefail
                   mkdir -p "$DEST"
-                  # v5+ unpacks a lone artifact without its own directory; find covers both.
-                  find rpm-artifacts -type f -name '*.rpm' -exec mv -v -t "$DEST" -- {} +
+                  # One file at a time: every arch builds the same .src.rpm (or arch-all
+                  # .deb), and the copies are identical; the last one wins.
+                  find rpm-artifacts -type f -name '*.rpm' -exec mv -f -- {} "$DEST"/ \;
                   n=$(find "$DEST" -name '*.rpm' | wc -l)
                   echo "RPMs: $n"
                   [ "$n" -gt 0 ] || { echo "::error::No RPMs for el${{ matrix.os_version }}"; exit 1; }
@@ -671,7 +672,7 @@ jobs:
                   mkdir -p "$DEST"
                   for k in "${!best[@]}"; do
                       echo "Using ${k}-r${best[$k]}"
-                      find "$SRC/${k}-r${best[$k]}" -type f -name '*.rpm' -exec cp -t "$DEST" -- {} +
+                      find "$SRC/${k}-r${best[$k]}" -type f -name '*.rpm' -exec cp -f -- {} "$DEST"/ \;
                   done
                   n=$(find "$DEST" -name '*.rpm' | wc -l)
                   echo "RPMs: $n"; ls -l "$DEST"
@@ -765,7 +766,7 @@ jobs:
                   done
                   mkdir -p "$DEST"
                   for k in "${!best[@]}"; do
-                      find "$SRC/${k}-r${best[$k]}" -type f -name '*.rpm' -exec cp -t "$DEST" -- {} +
+                      find "$SRC/${k}-r${best[$k]}" -type f -name '*.rpm' -exec cp -f -- {} "$DEST"/ \;
                   done
                   ls -l "$DEST"
 
@@ -1008,7 +1009,9 @@ jobs:
               run: |
                   set -euo pipefail
                   mkdir -p "$DEST"
-                  find deb-artifacts -type f -name '*.deb' -exec mv -v -t "$DEST" -- {} +
+                  # One file at a time: every arch builds the same .src.rpm (or arch-all
+                  # .deb), and the copies are identical; the last one wins.
+                  find deb-artifacts -type f -name '*.deb' -exec mv -f -- {} "$DEST"/ \;
                   n=$(find "$DEST" -name '*.deb' | wc -l)
                   echo "DEBs: $n"
                   [ "$n" -gt 0 ] || { echo "::error::No DEBs for ${{ matrix.distro }}"; exit 1; }
